@@ -96,7 +96,8 @@ The Control Plane only orchestrates workloads; it does not run your application 
 
 ---
 
-## Step 4: Configure OIDC Provider and IRSA for Amazon VPC CNI
+## Step 4: Configure OIDC Provider and IRSA for Amazon VPC CNI 
+## IF THIS STEP IS NOT DONEING MEANS IDENTITY PROVIDERS ARE NOT AVAILABLE SO YOU CAN SKIP.
 
 ### Why This Step Exists
 By default, Pods inherit the broad IAM permissions of the underlying EC2 worker node. **IAM Roles for Service Accounts (IRSA)** solves this security gap by linking a Kubernetes Service Account (`aws-node`) directly to a dedicated, least-privilege IAM Role (`eks-cni-plugin-role-cluster1`) via an **OpenID Connect (OIDC)** identity provider. This isolates network IP management permissions away from regular application Pods.
@@ -207,19 +208,18 @@ Before running `aws eks update-kubeconfig`, the AWS CLI needs an IAM identity wi
 1. Connect to your `eks-manager` EC2 instance via **SSH** or **EC2 Instance Connect**.
 2. Download, verify, and install the latest stable `kubectl` binary:
 ```bash
-# Download the latest stable kubectl binary and its SHA-256 checksum
-curl -LO "[https://dl.k8s.io/release/$(curl](https://dl.k8s.io/release/$(curl) -L -s [https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl](https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl)"
-curl -LO "[https://dl.k8s.io/release/$(curl](https://dl.k8s.io/release/$(curl) -L -s [https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl.sha256](https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl.sha256)"
 
-# Verify the binary checksum (should output: kubectl: OK)
-echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check
+curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
 
-# Install kubectl globally into /usr/local/bin
+curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl.sha256"
+
 sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
 
-# Clean up downloaded temporary files and verify installation
-rm -f kubectl kubectl.sha256
-kubectl version --client
+chmod +x kubectl
+mkdir -p ~/.local/bin
+mv ./kubectl ~/.local/bin/kubectl
+# and then append (or prepend) ~/.local/bin to $PATH
+
 
 ```
 
