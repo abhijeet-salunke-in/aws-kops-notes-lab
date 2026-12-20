@@ -873,3 +873,434 @@ destinations: EKS and KOPS.
 **Core idea:** GitHub Actions builds and publishes the application
 artifact; Git stores the desired deployment version; Argo CD reconciles
 that desired state into both Kubernetes clusters.
+
+
+# Multi-Cluster Application Load Balancer (ALB) Setup
+
+## 1. Objective
+
+Initially, our Node.js Todo application was accessible through two different URLs:
+
+- EKS application: `http://<EKS-PUBLIC-IP>:30080`
+- KOPS application: `http://<KOPS-PUBLIC-IP>:30080`
+
+We wanted to expose both Kubernetes deployments through a single public URL using an AWS Application Load Balancer (ALB).
+
+### Final objective
+
+- One public application URL.
+- One Application Load Balancer.
+- Two target groups: EKS and KOPS.
+- 50/50 weighted traffic distribution.
+- Health checks to verify backend availability.
+
+## 2. Final Architecture
+
+```text
+                         Users
+                           |
+                           |
+                    Single Public URL
+                           |
+                           v
+               AWS Application Load Balancer
+                    multi-cluster-todo-alb
+                           |
+                      HTTP : 80
+                           |
+                    Weighted Forwarding
+                       50% / 50%
+                      /         \
+                     /           \
+                    v             v
+             eks-todo-tg       kops-todo-tg
+                    |             |
+                    v             v
+               EKS Worker     KOPS Worker
+               Node:30080     Node:30080
+                    |             |
+                    v             v
+              EKS Kubernetes  KOPS Kubernetes
+                    |             |
+                    v             v
+              Node.js Todo    Node.js Todo
+               Application    Application
+```
+
+Both Kubernetes clusters run the same application, but each cluster has its own deployment and service.
+
+The ALB distributes incoming requests between the two target groups.
+
+**Important:** Each request is forwarded to one backend. It does not send the same request to both clusters.
+
+---
+
+## 3. Prerequisites
+
+Before creating the ALB, we verified the following:
+
+1. EKS and KOPS clusters were running.
+2. The application was accessible through both clusters.
+3. Both Kubernetes Services exposed NodePort `30080`.
+4. The ALB had network connectivity to both backend targets.
+5. Security group rules permitted traffic from the ALB to the backend nodes.
+
+### Kubernetes Service verification
+
+EKS:
+
+```bash
+kubectl --context eks-cluster1 get svc gitactions-nodejs-service -n default
+```
+
+KOPS:
+
+```bash
+kubectl --context abhi.k8s.local get svc gitactions-nodejs-service -n default
+```
+
+We used NodePort `30080` because the ALB target groups needed a port through which they could reach the application on the Kubernetes worker nodes.
+
+---
+
+## 4. Security Group Configuration
+
+We created a dedicated security group:
+
+**Name:** `multi-cluster-alb-sg`
+
+**Purpose:** To control incoming and outgoing traffic for our Application Load Balancer.
+
+### Inbound rule
+
+| Type | Protocol | Port | Source |
+|---|---|---|---|
+| HTTP | TCP | 80 | 0.0.0.0/0 |
+
+Why?
+
+Our application is publicly accessible, so users need to connect to the ALB through HTTP port 80.
+
+### Backend security group rules
+
+We also configured the worker-node security groups to allow traffic from the ALB security group on NodePort `30080`.
+
+| Backend | Protocol | Port | Source |
+|---|---|---|---|
+| EKS nodes | TCP | 30080 | ALB security group |
+| KOPS nodes | TCP | 30080 | ALB security group |
+
+Why?
+
+The ALB must communicate with the Kubernetes worker nodes. Allowing traffic from the ALB security group ensures that only the authorized load balancer can access this application port.
+
+**Security recommendation:** Do not expose NodePort `30080` publicly in production. Restrict access to the ALB security group.
+
+---
+
+## 5. Creating the EKS Target Group
+
+We navigated to:
+
+AWS Console → EC2 → Load Balancing → Target Groups → Create target group.
+
+Configuration:
+
+| Setting | Value |
+|---|---|
+| Target type | Instances |
+| Target group name | `eks-todo-tg` |
+| Protocol | HTTP |
+| Port | 30080 |
+| IP address type | IPv4 |
+| VPC | EKS/ALB VPC |
+
+### Why did we use an Instance target group?
+
+An Instance target group forwards traffic to registered EC2 instances.
+
+In our case, the registered EC2 instance is an EKS worker node.
+
+The ALB forwards traffic to:
+
+```text
+EKS Worker Node IP : 30080
+```
+
+We registered the EKS worker instance in this target group.
+
+### Health checks
+
+We configured HTTP health checks so AWS could determine whether the registered backend was available.
+
+After registration, the target group showed:
+
+```text
+Total targets: 1
+Healthy: 1
+Unhealthy: 0
+```
+
+This confirmed that the ALB could successfully communicate with the EKS backend.
+
+---
+
+## 6. Creating the KOPS Target Group
+
+We created another target group.
+
+Configuration:
+
+| Setting | Value |
+|---|---|
+| Target type | IP addresses |
+| Target group name | `kops-todo-tg` |
+| Protocol | HTTP |
+| Port | 30080 |
+| IP address type | IPv4 |
+| VPC | ALB VPC |
+
+### Why did we use an IP target group?
+
+Unlike the EKS target group, we registered the KOPS worker using its private IP address.
+
+Our registered KOPS worker IP was:
+
+```text
+172.20.12.172
+```
+
+The ALB forwards traffic to:
+
+```text
+172.20.12.172:30080
+```
+
+We used the private IP rather than the public IP because the ALB communicates with the backend through private network connectivity.
+
+**Important networking requirement:** The ALB must have a valid network path to the KOPS private IP. If the clusters are in different VPCs, the required VPC connectivity, routes, and security group permissions must be configured.
+
+After registering the KOPS target, its health status became:
+
+```text
+Total targets: 1
+Healthy: 1
+Unhealthy: 0
+```
+
+This confirmed successful connectivity to the KOPS backend.
+
+---
+
+## 7. Creating the Application Load Balancer
+
+We navigated to:
+
+AWS Console → EC2 → Load Balancers → Create Load Balancer → Application Load Balancer.
+
+### Basic configuration
+
+| Setting | Value |
+|---|---|
+| Name | `multi-cluster-todo-alb` |
+| Scheme | Internet-facing |
+| IP address type | IPv4 |
+| VPC | `vpc-080ae6659ba7d2026` |
+| Security group | `multi-cluster-alb-sg` |
+
+### Availability Zones and subnets
+
+We selected two Availability Zones:
+
+- `ap-southeast-2a`
+- `ap-southeast-2c`
+
+We selected a public subnet in each Availability Zone.
+
+Why?
+
+An internet-facing ALB needs public subnets with internet gateway routing. Selecting multiple Availability Zones improves availability and allows the load balancer to operate across zones.
+
+---
+
+## 8. Configuring the ALB Listener
+
+We configured the listener as follows:
+
+| Setting | Value |
+|---|---|
+| Protocol | HTTP |
+| Port | 80 |
+| Routing action | Forward to target groups |
+
+Why?
+
+The listener accepts incoming HTTP requests from users and forwards them to the configured target groups.
+
+### Weighted forwarding configuration
+
+We added both target groups to the listener's default forwarding action.
+
+| Target group | Weight | Traffic percentage |
+|---|---:|---:|
+| `eks-todo-tg` | 1 | 50% |
+| `kops-todo-tg` | 1 | 50% |
+
+Target group stickiness was disabled.
+
+### Why use weighted forwarding?
+
+Weighted forwarding allows one ALB listener to distribute traffic across multiple target groups.
+
+In our project:
+
+- 50% weight goes to EKS.
+- 50% weight goes to KOPS.
+
+This is useful for multi-cluster deployments, traffic splitting, and gradual rollout strategies.
+
+The distribution is approximate over multiple requests. It does not guarantee that every pair of requests will be split exactly one-to-one.
+
+---
+
+## 9. Creating the ALB
+
+After configuring the VPC, subnets, security group, and listener, we created the load balancer.
+
+**Load balancer name:**
+
+```text
+multi-cluster-todo-alb
+```
+
+**DNS name:**
+
+```text
+multi-cluster-todo-alb-1910621852.ap-southeast-2.elb.amazonaws.com
+```
+
+Initially, AWS showed the load balancer status as `Provisioning`.
+
+After provisioning, it became available to receive traffic.
+
+---
+
+## 10. Target Group Health Verification
+
+After creating the ALB, we checked the Targets tab of both target groups.
+
+### EKS target group
+
+```text
+Target group: eks-todo-tg
+
+Total targets: 1
+Healthy: 1
+Unhealthy: 0
+Port: 30080
+```
+
+### KOPS target group
+
+```text
+Target group: kops-todo-tg
+
+Total targets: 1
+Healthy: 1
+Unhealthy: 0
+Port: 30080
+```
+
+### Why are health checks important?
+
+Health checks allow the ALB to identify whether a backend is healthy.
+
+If a registered target becomes unhealthy, the ALB stops routing new requests to that unhealthy target, subject to the configured target-group health and routing settings.
+
+This helps prevent traffic from being sent to an unavailable application backend.
+
+---
+
+## 11. Final Application URL
+
+After configuring both target groups and the listener, we accessed the application through one public URL:
+
+```text
+http://multi-cluster-todo-alb-1910621852.ap-southeast-2.elb.amazonaws.com
+```
+
+We refreshed the application multiple times to test the load balancer.
+
+The ALB distributed requests between the EKS and KOPS target groups according to their configured weights.
+
+### Final result
+
+| Component | Status |
+|---|---|
+| EKS cluster | Running |
+| KOPS cluster | Running |
+| EKS target group | Healthy |
+| KOPS target group | Healthy |
+| Application Load Balancer | Created |
+| Listener | HTTP : 80 |
+| EKS traffic weight | 50% |
+| KOPS traffic weight | 50% |
+| Single application URL | Working |
+
+---
+
+## 12. Important Production Considerations
+
+This project demonstrates multi-cluster traffic distribution. Before using the same architecture in production, consider the following:
+
+1. **HTTPS:** Configure an HTTPS listener on port 443 using an ACM certificate. Redirect HTTP traffic to HTTPS.
+2. **Application state:** Keep the application stateless or use shared session storage and a shared database. Otherwise, requests routed to different clusters may not see the same session or data.
+3. **High availability:** Register multiple worker nodes in each target group across Availability Zones where appropriate.
+4. **Security:** Restrict backend NodePort access to the ALB security group.
+5. **Monitoring:** Monitor ALB access logs, CloudWatch metrics, target health, and application logs.
+6. **Health checks:** Use a dedicated application health endpoint if available.
+7. **Disaster recovery:** Test what happens when one cluster or its application becomes unavailable.
+8. **Cost:** Remember that ALB, networking, data transfer, and the Kubernetes clusters themselves incur AWS costs.
+
+---
+
+## 13. What We Achieved
+
+We extended our GitOps multi-cluster architecture by adding a centralized AWS Application Load Balancer.
+
+Previously, users had to access EKS and KOPS through separate URLs.
+
+Now, both Kubernetes clusters are accessible through a single public endpoint, with weighted traffic distribution between the two environments.
+
+**Final architecture:**
+
+```text
+GitHub Actions
+      |
+      v
+Build, Test, Scan and Push Docker Image
+      |
+      v
+Update Helm Image Tag in Git
+      |
+      v
+Argo CD
+      |
+      +--------------------+
+      |                    |
+      v                    v
+  EKS Cluster          KOPS Cluster
+      |                    |
+      v                    v
+ Node.js App            Node.js App
+      |                    |
+      +----------+---------+
+                 |
+                 v
+       AWS Application Load Balancer
+                 |
+                 v
+          Single Public URL
+```
+
+This completes the multi-cluster application deployment and centralized traffic distribution part of our GitOps project.
